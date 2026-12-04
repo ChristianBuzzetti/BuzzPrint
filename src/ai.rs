@@ -885,7 +885,6 @@ pub fn save_redacted_copy(it: &Item, spots: &[Spot]) -> Result<Item, String> {
         if !it.section.is_empty() {
             let _ = st.update_meta(&copy, "section", Value::String(it.section.clone()));
         }
-        st.changed();
         Ok(st.find(&copy.id).unwrap_or(copy))
     })
 }

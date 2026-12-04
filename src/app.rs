@@ -170,11 +170,10 @@ pub fn run(start_hidden: bool) {
         } else {
             post(Cmd::ShowLibrary);
         }
-        // Primer arranque: la guía y (con permiso) ImprPant para BuzzPrint. Después, el OCR de lo que falte.
+        // Primer arranque: la guía y (con permiso) ImprPant para BuzzPrint.
         post(Cmd::Run(Box::new(|| {
             crate::gui::guide::offer_once();
             offer_print_screen();
-            crate::ocr::refresh();
         })));
         trim_memory();
 
@@ -412,7 +411,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(id) = S.with(|s| s.toast_item.borrow().clone()) {
                         match store::with(|s| s.find(&id)) {
                             Some(it) if it.is_recording() => crate::output::shell_open(&it.path),
-                            _ => post(Cmd::OpenEditor(Some(id))),
+                            _ => post(Cmd::Run(Box::new(move || crate::gui::editor::open_new_capture(id)))),
                         }
                     }
                 }
@@ -437,8 +436,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         crate::watch::WM_LIBRARY_CHANGED => {
-            store::with(|s| s.changed());
-            host::wake_all();
+            crate::watch::refresh();
             0
         }
         WM_TIMER if wp == TIMER_DELAY => {
@@ -504,7 +502,10 @@ fn run_queue() {
                 crate::output::paste_into(prev as HWND);
             }
             Cmd::Toast(title, text) => notify(&title, &text, None),
-            Cmd::LibraryChanged => host::wake_all(),
+            Cmd::LibraryChanged => {
+                crate::watch::refresh_if_unwatched();
+                host::wake_all();
+            }
             Cmd::Run(f) => f(),
             Cmd::WindowClosed => {
                 trim_memory();
@@ -628,10 +629,11 @@ fn run_capture(mode: Mode) -> Result<Option<store::Item>, String> {
 fn after_capture(item: store::Item) {
     let st = store::settings();
     host::wake_all();
-    crate::ocr::refresh();
+    crate::watch::refresh_if_unwatched();
     crate::gui::ai::auto_caption(item.clone());
     if st.open_editor_after_capture {
-        post(Cmd::OpenEditor(Some(item.id)));
+        let id = item.id;
+        post(Cmd::Run(Box::new(move || crate::gui::editor::open_new_capture(id))));
     } else {
         let title = if st.copy_after_capture { t("Captura copiada y guardada") } else { t("Captura guardada") };
         let text = format!("{} · {} {}", t("Clic acá para editarla"), key_text(HK_PICK), t("para elegir otra"));
@@ -673,14 +675,14 @@ fn recording_done(keep: bool) {
         host::close(h);
     }
     let result = crate::record::DONE.lock().unwrap().take();
-    store::with(|s| s.changed());
-    host::wake_all();
     if !keep {
         return;
     }
     match result {
         Some(Ok(id)) => {
-            let Some(item) = store::with(|s| s.find(&id)) else { return };
+            let Some(item) = store::with(|s| s.add_recording(&id)) else { return };
+            crate::watch::refresh_if_unwatched();
+            host::wake_all();
             let copy = store::settings().copy_after_capture;
             if copy {
                 copy_files(main_hwnd(), &[item.path.clone()]);
@@ -738,14 +740,14 @@ pub fn selftest(dir: &std::path::Path) -> i32 {
         let p = |x: f32, y: f32| P { x: w * x, y: h * y };
         let red = Argb::from_rgb(230, 30, 40);
         let mut marks = vec![
-            Mark { kind: Tool::Highlight, color: Argb::from_rgb(255, 214, 0), width: 4.0, pts: vec![p(0.05, 0.30), p(0.45, 0.36)], text: String::new(), font_size: 18.0, number: 0 },
-            Mark { kind: Tool::Rect, color: red, width: 4.0, pts: vec![p(0.55, 0.25), p(0.92, 0.55)], text: String::new(), font_size: 18.0, number: 0 },
-            Mark { kind: Tool::Arrow, color: red, width: 5.0, pts: vec![p(0.40, 0.70), p(0.54, 0.50)], text: String::new(), font_size: 18.0, number: 0 },
-            Mark { kind: Tool::Step, color: red, width: 4.0, pts: vec![p(0.55, 0.25)], text: String::new(), font_size: 26.0, number: 1 },
-            Mark { kind: Tool::Text, color: red, width: 4.0, pts: vec![p(0.20, 0.72)], text: "Revisar este valor".into(), font_size: 24.0, number: 0 },
-            Mark { kind: Tool::Blur, color: Argb::from_rgb(0, 0, 0), width: 4.0, pts: vec![p(0.05, 0.80), p(0.30, 0.92)], text: String::new(), font_size: 18.0, number: 0 },
+            Mark { kind: Tool::Highlight, color: Argb::from_rgb(255, 214, 0), width: 4.0, pts: vec![p(0.05, 0.30), p(0.45, 0.36)], text: String::new(), font_size: 18.0, number: 0, opacity: crate::marks::default_opacity(Tool::Highlight) },
+            Mark { kind: Tool::Rect, color: red, width: 4.0, pts: vec![p(0.55, 0.25), p(0.92, 0.55)], text: String::new(), font_size: 18.0, number: 0, opacity: crate::marks::default_opacity(Tool::Rect) },
+            Mark { kind: Tool::Arrow, color: red, width: 5.0, pts: vec![p(0.40, 0.70), p(0.54, 0.50)], text: String::new(), font_size: 18.0, number: 0, opacity: crate::marks::default_opacity(Tool::Arrow) },
+            Mark { kind: Tool::Step, color: red, width: 4.0, pts: vec![p(0.55, 0.25)], text: String::new(), font_size: 26.0, number: 1, opacity: crate::marks::default_opacity(Tool::Step) },
+            Mark { kind: Tool::Text, color: red, width: 4.0, pts: vec![p(0.20, 0.72)], text: "Revisar este valor".into(), font_size: 24.0, number: 0, opacity: crate::marks::default_opacity(Tool::Text) },
+            Mark { kind: Tool::Blur, color: Argb::from_rgb(0, 0, 0), width: 4.0, pts: vec![p(0.05, 0.80), p(0.30, 0.92)], text: String::new(), font_size: 18.0, number: 0, opacity: crate::marks::default_opacity(Tool::Blur) },
         ];
-        marks.push(Mark { kind: Tool::Ellipse, color: Argb::from_rgb(20, 110, 230), width: 3.0, pts: vec![p(0.1, 0.1), p(0.3, 0.25)], text: String::new(), font_size: 18.0, number: 0 });
+        marks.push(Mark { kind: Tool::Ellipse, color: Argb::from_rgb(20, 110, 230), width: 3.0, pts: vec![p(0.1, 0.1), p(0.3, 0.25)], text: String::new(), font_size: 18.0, number: 0, opacity: crate::marks::default_opacity(Tool::Ellipse) });
         let out = crate::marks::render(&base, &marks);
         match crate::image::save_png(&out, &dir.join("marks.png")) {
             Ok(()) => println!("OK marks.png"),

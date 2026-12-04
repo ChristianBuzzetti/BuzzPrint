@@ -27,6 +27,15 @@ struct Row {
     orig_note: String,
 }
 
+/// Selector "Agregar capturas": la biblioteca menos las que ya están en la exportación.
+struct AddPick {
+    items: Vec<store::Item>,
+    chosen: Vec<String>,
+    filter: String,
+    /// Último clic (captura y hora) para reconocer el doble clic sobre la misma captura.
+    last_click: Option<(String, f64)>,
+}
+
 enum Busy {
     Idle,
     Working(Receiver<Result<PathBuf, String>>),
@@ -59,6 +68,7 @@ pub struct ExportView {
     page: usize,
     /// Al elegir una captura de la lista, la vista previa va a su página.
     follow: bool,
+    adding: Option<AddPick>,
 }
 
 pub fn open(ids: Vec<String>) {
@@ -98,6 +108,7 @@ pub fn open(ids: Vec<String>) {
         drag_from: None,
         page: 0,
         follow: false,
+        adding: None,
     };
     v.set_items(items);
     host::open(Box::new(v), Options { width: 1360.0, height: 840.0, min_width: 1040.0, min_height: 620.0, ..Default::default() });
@@ -160,20 +171,159 @@ impl ExportView {
         self.status = t("La IA escribió la guía. Revisala antes de exportar.");
     }
 
+    fn row_of(it: store::Item) -> Row {
+        let title = it.display();
+        let note = it.note.clone();
+        let size = export::size_of(&it);
+        Row { orig_title: title.clone(), orig_note: note.clone(), size, page: Page { title, note, item: it } }
+    }
+
     fn set_items(&mut self, items: Vec<store::Item>) {
-        self.rows = items
-            .into_iter()
-            .map(|it| {
-                let title = it.display();
-                let note = it.note.clone();
-                let size = export::size_of(&it);
-                Row { orig_title: title.clone(), orig_note: note.clone(), size, page: Page { title, note, item: it } }
-            })
-            .collect();
+        self.rows = items.into_iter().map(Self::row_of).collect();
         self.selected = 0;
         if self.title.is_empty() {
             let now = crate::clock::Stamp::now();
             self.title = format!("{} {}", t("Capturas"), now.date_text());
+        }
+    }
+
+    /// Abre el selector para sumar capturas sin perder lo ya editado (títulos, notas, orden, opciones).
+    fn open_add(&mut self) {
+        let have: std::collections::HashSet<String> = self.rows.iter().map(|r| r.page.item.id.clone()).collect();
+        let items = store::with(|s| s.all().iter().filter(|i| !i.is_recording() && !have.contains(&i.id)).cloned().collect::<Vec<_>>());
+        self.adding = Some(AddPick { items, chosen: Vec::new(), filter: String::new(), last_click: None });
+    }
+
+    /// Suma las capturas elegidas justo después de la captura seleccionada (o al final si no hay lista).
+    fn add_items(&mut self, ids: &[String], items: &[store::Item]) {
+        let new: Vec<Row> = ids.iter().filter_map(|id| items.iter().find(|i| &i.id == id).cloned()).map(Self::row_of).collect();
+        if new.is_empty() {
+            return;
+        }
+        let n = new.len();
+        let at = if self.rows.is_empty() { 0 } else { (self.selected + 1).min(self.rows.len()) };
+        self.rows.splice(at..at, new);
+        self.selected = at;
+        self.follow = true;
+        if self.title.is_empty() {
+            self.title = format!("{} {}", t("Capturas"), crate::clock::Stamp::now().date_text());
+        }
+        self.status = crate::i18n::f("Se agregaron {0} captura(s).", &[&n]);
+    }
+
+    fn add_dialog(&mut self, ctx: &egui::Context, thumbs: &mut Thumbs) {
+        let Some(pick) = self.adding.as_mut() else { return };
+        let c = colors();
+        let mut done: Option<bool> = None; // Some(true) agregar, Some(false) cancelar
+        let mut toggle: Option<String> = None;
+        let q = pick.filter.trim().to_lowercase();
+        let shown: Vec<usize> = (0..pick.items.len())
+            .filter(|&i| {
+                let it = &pick.items[i];
+                q.is_empty() || it.display().to_lowercase().contains(&q) || it.note.to_lowercase().contains(&q) || it.created.long().to_lowercase().contains(&q)
+            })
+            .collect();
+        let modal = egui::Modal::new(egui::Id::new("export-add")).show(ctx, |ui| {
+            ui.set_width(660.0);
+            ui.label(RichText::new(t("Agregar capturas")).font(bold(15.0)).color(c.ink));
+            muted(ui, t("Se suman después de la captura elegida, sin perder lo que ya editaste."));
+            ui.add_space(8.0);
+            ui.add(super::field(&mut pick.filter).hint_text(t("Buscar por título, nota o fecha")).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+            const COLS: usize = 4;
+            const CW: f32 = 156.0;
+            const PH: f32 = 92.0;
+            egui::ScrollArea::vertical().id_salt("ex_add").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                if pick.items.is_empty() {
+                    muted(ui, t("Todas las capturas de la biblioteca ya están en la exportación."));
+                } else if shown.is_empty() {
+                    muted(ui, t("Ninguna captura coincide con la búsqueda."));
+                }
+                for chunk in shown.chunks(COLS) {
+                    ui.horizontal(|ui| {
+                        for &i in chunk {
+                            let it = &pick.items[i];
+                            let on = pick.chosen.contains(&it.id);
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(CW, PH + 34.0), Sense::click());
+                            if ui.is_rect_visible(r) {
+                                let p = ui.painter();
+                                p.rect_filled(r, CornerRadius::same(8), if on { alpha(c.accent, 0.14) } else { c.raised });
+                                let pic = Rect::from_min_size(r.min + Vec2::splat(5.0), Vec2::new(CW - 10.0, PH - 6.0));
+                                p.rect_filled(pic, CornerRadius::same(5), c.canvas);
+                                if let Some((tex, size)) = thumbs.get(ctx, &it.path, 240) {
+                                    let inner = pic.shrink(2.0);
+                                    let k = (inner.width() / size.x).min(inner.height() / size.y);
+                                    p.image(tex, Rect::from_center_size(inner.center(), size * k), Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                }
+                                let name = it.display();
+                                let name = if name.chars().count() > 22 { format!("{}…", name.chars().take(21).collect::<String>()) } else { name };
+                                p.text(egui::pos2(r.min.x + 7.0, pic.max.y + 5.0), egui::Align2::LEFT_TOP, name, super::prop(11.5), c.ink);
+                                p.text(egui::pos2(r.min.x + 7.0, pic.max.y + 20.0), egui::Align2::LEFT_TOP, it.created.short(), mono(9.5), c.muted);
+                                p.rect_stroke(r, CornerRadius::same(8), Stroke::new(if on { 2.0 } else { 1.0 }, if on { c.accent } else { c.faint_border }), egui::StrokeKind::Inside);
+                                if on {
+                                    let n = pick.chosen.iter().position(|x| x == &it.id).unwrap_or(0) + 1;
+                                    let b = egui::pos2(r.max.x - 15.0, r.min.y + 15.0);
+                                    p.circle_filled(b, 10.0, c.accent);
+                                    p.text(b, egui::Align2::CENTER_CENTER, n.to_string(), bold(11.0), c.on_accent);
+                                }
+                            }
+                            if resp.on_hover_text(it.display()).clicked() {
+                                let now = ui.input(|i| i.time);
+                                let double = pick.last_click.as_ref().is_some_and(|(id, at)| id == &it.id && now - at < 0.4);
+                                if double {
+                                    // Doble clic sobre la misma captura: la suma (con las ya marcadas) y cierra.
+                                    if !pick.chosen.contains(&it.id) {
+                                        pick.chosen.push(it.id.clone());
+                                    }
+                                    done = Some(true);
+                                    pick.last_click = None;
+                                } else {
+                                    toggle = Some(it.id.clone());
+                                    pick.last_click = Some((it.id.clone(), now));
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let n = pick.chosen.len();
+                let label = if n == 0 { t("Agregar") } else { format!("{} ({n})", t("Agregar")) };
+                if ui.add_enabled(n > 0, egui::Button::new(RichText::new(label).font(bold(13.0)).color(c.on_accent)).fill(c.accent)).clicked() {
+                    done = Some(true);
+                }
+                if ui.button(t("Cancelar")).clicked() {
+                    done = Some(false);
+                }
+                if n > 0 && ui.button(t("Quitar selección")).clicked() {
+                    pick.chosen.clear();
+                }
+            });
+        });
+        if let Some(id) = toggle {
+            if done.is_none() {
+                if let Some(k) = pick.chosen.iter().position(|x| x == &id) {
+                    pick.chosen.remove(k);
+                } else {
+                    pick.chosen.push(id);
+                }
+            }
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter)) && !pick.chosen.is_empty() {
+            done = Some(true);
+        }
+        if modal.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        match done {
+            Some(true) => {
+                let p = self.adding.take().unwrap();
+                self.add_items(&p.chosen, &p.items);
+            }
+            Some(false) => self.adding = None,
+            None => {}
         }
     }
 
@@ -308,7 +458,12 @@ impl ExportView {
         ui.horizontal(|ui| {
             caption(ui, &count(self.rows.len(), "captura", "capturas"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(t("Ordenar por fecha")).on_hover_text(t("De la más vieja a la más nueva")).clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if super::widgets::mini_button(ui, super::widgets::glyph::ADD, &t("Agregar"), true, &t("Sumar más capturas de la biblioteca sin perder lo editado")).clicked() {
+                    self.open_add();
+                }
+                let tip = format!("{} · {}", t("Ordenar por fecha"), t("De la más vieja a la más nueva"));
+                if super::widgets::mini_button(ui, super::widgets::glyph::SORT, &t("Por fecha"), false, &tip).clicked() {
                     self.rows.sort_by(|a, b| a.page.item.created.cmp(&b.page.item.created));
                 }
             });
@@ -537,7 +692,7 @@ impl ExportView {
             ui.horizontal(|ui| {
                 caption(ui, &t("Diseño"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(format!("{}…", t("Todas"))).on_hover_text(t("Ver, crear, duplicar o editar plantillas")).clicked() {
+                    if super::widgets::mini_button(ui, super::widgets::glyph::LIST, &t("Todas"), false, &t("Ver, crear, duplicar o editar plantillas")).clicked() {
                         post(Cmd::Run(Box::new(super::templates::open)));
                     }
                 });
@@ -724,7 +879,7 @@ impl View for ExportView {
     fn ui(&mut self, ctx: &egui::Context, win: &mut WinCtl) {
         self.poll();
         let c = colors();
-        let mut thumbs = self.thumbs.take().unwrap_or_else(|| Thumbs::with_cap(win.hwnd, 20));
+        let mut thumbs = self.thumbs.take().unwrap_or_else(|| Thumbs::with_cap(win.hwnd, 48));
         egui::SidePanel::left("ex_rows")
             .resizable(false)
             .exact_width(340.0)
@@ -733,6 +888,10 @@ impl View for ExportView {
                 if self.rows.is_empty() {
                     ui.add_space(40.0);
                     muted(ui, t("Elegí capturas en la biblioteca y volvé a Exportar (Ctrl+E)."));
+                    ui.add_space(10.0);
+                    if ui.button(format!("+ {}", t("Agregar capturas"))).clicked() {
+                        self.open_add();
+                    }
                 } else {
                     self.list(ui, ctx, &mut thumbs);
                 }
@@ -749,7 +908,9 @@ impl View for ExportView {
                     self.preview(ui, ctx, &mut thumbs);
                 }
             });
+        self.add_dialog(ctx, &mut thumbs);
         self.thumbs = Some(thumbs);
         self.template_editor(ctx, win.hwnd);
     }
 }
+

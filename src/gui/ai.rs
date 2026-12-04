@@ -195,7 +195,6 @@ fn apply_captions(out: &[(Item, String, String)]) -> usize {
                 let _ = s.update_meta(it, "title", Value::String(title.clone()));
             }
         }
-        s.changed();
         n
     });
     host::wake_all();
@@ -305,7 +304,6 @@ fn organize(title: String, sel: Vec<Item>) {
                                 s.set_section(std::slice::from_ref(it), sec);
                             }
                         }
-                        s.changed();
                     });
                     host::wake_all();
                     crate::app::notify(&t("Ordenar la biblioteca"), &f("IA: {0} captura(s) ordenadas", &[&keep.len()]), None);

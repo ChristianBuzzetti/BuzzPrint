@@ -305,6 +305,19 @@ pub fn bar_button(ui: &mut Ui, job: egui::text::LayoutJob, accent: bool, tip: &s
     if tip.is_empty() { r } else { r.on_hover_text(tip) }
 }
 
+/// Botón chico para encabezados de sección (ícono + texto, 26 px de alto). `accent` = acción principal del encabezado.
+pub fn mini_button(ui: &mut Ui, g: char, text: &str, accent: bool, tip: &str) -> Response {
+    let c = colors();
+    let ink = if accent { c.accent } else { c.ink };
+    let (fill, stroke) = if accent { (crate::theme::alpha(c.accent, 0.12), crate::theme::alpha(c.accent, 0.55)) } else { (c.raised, c.faint_border) };
+    let b = egui::Button::new(icon_label(g, text, 12.0, ink)).fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(radius()).min_size(Vec2::new(0.0, 26.0));
+    let r = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(10.0, 3.0);
+        ui.add(b)
+    }).inner.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if tip.is_empty() { r } else { r.on_hover_text(tip) }
+}
+
 /// Botón cuadrado solo con ícono (.icon-btn).
 pub fn icon_button(ui: &mut Ui, g: char, tip: &str) -> Response {
     let c = colors();

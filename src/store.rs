@@ -14,6 +14,7 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -28,6 +29,12 @@ use windows_sys::Win32::UI::Shell::{
 use crate::clock::Stamp;
 use crate::i18n::{es, t};
 use crate::win::wide_os;
+
+mod index;
+pub use index::{LibraryFolders, LibraryIndex};
+
+#[cfg(test)]
+mod tests;
 
 // ------------------------------------------------------------------ configuración
 
@@ -174,14 +181,14 @@ pub fn new_id() -> String {
 
 // ------------------------------------------------------------------ elementos
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Kind {
     Image,
     Video,
     Audio,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Item {
     pub id: String,
     pub path: PathBuf,
@@ -203,6 +210,51 @@ pub struct Item {
 }
 
 impl Item {
+    fn read(path: PathBuf, side: &Path, kind: Kind, created_on_disk: impl FnOnce() -> Stamp) -> Self {
+        let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let created = Stamp::parse_id(&id).unwrap_or_else(created_on_disk);
+        let is_image = kind == Kind::Image;
+        let orig_path = side.join(format!("{id}.{}", if is_image { "png" } else { "none" }));
+        let (width, height) = if is_image { png_size(&path) } else { (0, 0) };
+        let mut item = Self {
+            edited: is_image && orig_path.exists(),
+            meta_path: side.join(format!("{id}.json")),
+            thumb_path: (!is_image).then(|| side.join(format!("{id}.png"))),
+            id,
+            path,
+            orig_path,
+            created,
+            title: String::new(),
+            source: String::new(),
+            note: String::new(),
+            section: String::new(),
+            pinned: false,
+            width,
+            height,
+            kind,
+            duration: 0.0,
+            ocr_text: None,
+        };
+        if let Some(meta) = read_json(&item.meta_path) {
+            item.apply_meta(&meta);
+        }
+        item
+    }
+
+    fn apply_meta(&mut self, meta: &Map<String, Value>) {
+        self.title = str_of(meta, "title");
+        self.section = str_of(meta, "section");
+        self.source = str_of(meta, "source");
+        self.pinned = meta.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        if self.is_recording() {
+            self.duration = meta.get("duration").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+                .filter(|duration| duration.is_finite()).unwrap_or(0.0);
+        } else {
+            self.note = str_of(meta, "note");
+            self.ocr_text = meta.get("ocr").and_then(Value::as_str).map(str::to_owned);
+        }
+    }
+
     pub fn is_recording(&self) -> bool {
         self.kind != Kind::Image
     }
@@ -228,6 +280,7 @@ pub struct Store {
     pub record_meta_dir: PathBuf,
     cache: Option<Vec<Item>>,
     rec_cache: Option<Vec<Item>>,
+    pub library_index: Option<Arc<LibraryIndex>>,
     /// Sube con cada cambio: las ventanas abiertas se refrescan cuando lo ven cambiar.
     pub revision: u64,
 }
@@ -318,13 +371,46 @@ fn read_json(path: &Path) -> Option<Map<String, Value>> {
 fn png_size(path: &Path) -> (u32, u32) {
     use std::io::Read;
     let mut h = [0u8; 24];
-    match fs::File::open(path).and_then(|mut f| f.read_exact(&mut h)) {
-        Ok(()) if &h[1..4] == b"PNG" => (
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut h))
+        .map_or((0, 0), |_| png_header_size(&h))
+}
+
+fn png_header_size(h: &[u8]) -> (u32, u32) {
+    if h.len() >= 24 && &h[1..4] == b"PNG" {
+        (
             u32::from_be_bytes([h[16], h[17], h[18], h[19]]),
             u32::from_be_bytes([h[20], h[21], h[22], h[23]]),
-        ),
-        _ => (0, 0),
+        )
+    } else {
+        (0, 0)
     }
+}
+
+fn item_kind(path: &Path, recordings: bool) -> Option<Kind> {
+    let ext = path.extension()?;
+    if recordings {
+        if ext.eq_ignore_ascii_case("mp4") { Some(Kind::Video) }
+        else if ext.eq_ignore_ascii_case("mp3") { Some(Kind::Audio) }
+        else { None }
+    } else {
+        ext.eq_ignore_ascii_case("png").then_some(Kind::Image)
+    }
+}
+
+fn compare_items(a: &Item, b: &Item) -> std::cmp::Ordering {
+    b.pinned.cmp(&a.pinned).then(b.created.cmp(&a.created)).then(a.path.cmp(&b.path))
+}
+
+fn read_folder(dir: &Path, side: &Path, recordings: bool) -> Vec<Item> {
+    let mut items: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| {
+        let path = entry.path();
+        let kind = item_kind(&path, recordings)?;
+        Some(Item::read(path, side, kind, || {
+            entry.metadata().and_then(|meta| meta.created()).map(Stamp::from_system).unwrap_or_default()
+        }))
+    }).collect();
+    items.sort_by(compare_items);
+    items
 }
 
 fn str_of(m: &Map<String, Value>, k: &str) -> String {
@@ -349,6 +435,7 @@ impl Store {
             record_meta_dir: PathBuf::new(),
             cache: None,
             rec_cache: None,
+            library_index: None,
             revision: 1,
         };
         s.apply_folders();
@@ -386,114 +473,89 @@ impl Store {
         self.changed();
     }
 
-    pub fn changed(&mut self) {
+    pub fn library_folders(&self) -> LibraryFolders {
+        LibraryFolders {
+            captures: self.capture_dir.clone(),
+            originals: self.orig_dir.clone(),
+            recordings: self.record_dir.clone(),
+            recording_meta: self.record_meta_dir.clone(),
+        }
+    }
+
+    pub fn start_index(&mut self, index: Option<LibraryIndex>) {
+        if let Some(index) = index {
+            self.install_index(Arc::new(index));
+        } else {
+            self.cache = Some(Vec::new());
+            self.rec_cache = Some(Vec::new());
+            self.library_index = None;
+            self.revision += 1;
+        }
+    }
+
+    pub fn install_index(&mut self, index: Arc<LibraryIndex>) {
+        self.cache = Some(index.captures());
+        self.rec_cache = Some(index.recordings());
+        self.library_index = Some(index);
+        self.revision += 1;
+    }
+
+    fn changed(&mut self) {
         self.cache = None;
         self.rec_cache = None;
+        self.library_index = None;
         self.revision += 1;
     }
 
     /// Capturas, fijadas primero y luego de la más nueva a la más vieja.
     pub fn all(&mut self) -> &Vec<Item> {
-        if self.cache.is_none() {
-            let mut list = Vec::new();
-            if let Ok(rd) = fs::read_dir(&self.capture_dir) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
-                        continue;
-                    }
-                    let id = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                    let created = Stamp::parse_id(&id).unwrap_or_else(|| {
-                        e.metadata().and_then(|m| m.created()).map(Stamp::from_system).unwrap_or_default()
-                    });
-                    let orig_path = self.orig_dir.join(format!("{id}.png"));
-                    let meta_path = self.orig_dir.join(format!("{id}.json"));
-                    let (width, height) = png_size(&p);
-                    let mut it = Item {
-                        edited: orig_path.exists(),
-                        id,
-                        path: p,
-                        orig_path,
-                        meta_path,
-                        thumb_path: None,
-                        created,
-                        title: String::new(),
-                        source: String::new(),
-                        note: String::new(),
-                        section: String::new(),
-                        pinned: false,
-                        width,
-                        height,
-                        kind: Kind::Image,
-                        duration: 0.0,
-                        ocr_text: None,
-                    };
-                    if let Some(m) = read_json(&it.meta_path) {
-                        it.title = str_of(&m, "title");
-                        it.section = str_of(&m, "section");
-                        it.source = str_of(&m, "source");
-                        it.note = str_of(&m, "note");
-                        it.pinned = m.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-                        if let Some(Value::String(o)) = m.get("ocr") {
-                            it.ocr_text = Some(o.clone());
-                        }
-                    }
-                    list.push(it);
-                }
-            }
-            list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.created.cmp(&a.created)));
-            self.cache = Some(list);
-        }
-        self.cache.as_ref().unwrap()
+        self.cache.get_or_insert_with(|| read_folder(&self.capture_dir, &self.orig_dir, false))
     }
 
     pub fn recordings(&mut self) -> &Vec<Item> {
-        if self.rec_cache.is_none() {
-            let mut list = Vec::new();
-            if let Ok(rd) = fs::read_dir(&self.record_dir) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                    if ext != "mp4" && ext != "mp3" {
-                        continue;
-                    }
-                    let id = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                    let created = Stamp::parse_id(&id).unwrap_or_else(|| {
-                        e.metadata().and_then(|m| m.created()).map(Stamp::from_system).unwrap_or_default()
-                    });
-                    let mut it = Item {
-                        orig_path: self.record_meta_dir.join(format!("{id}.none")),
-                        meta_path: self.record_meta_dir.join(format!("{id}.json")),
-                        thumb_path: Some(self.record_meta_dir.join(format!("{id}.png"))),
-                        id,
-                        path: p,
-                        created,
-                        title: String::new(),
-                        source: String::new(),
-                        note: String::new(),
-                        section: String::new(),
-                        pinned: false,
-                        width: 0,
-                        height: 0,
-                        kind: if ext == "mp4" { Kind::Video } else { Kind::Audio },
-                        duration: 0.0,
-                        edited: false,
-                        ocr_text: None,
-                    };
-                    if let Some(m) = read_json(&it.meta_path) {
-                        it.title = str_of(&m, "title");
-                        it.section = str_of(&m, "section");
-                        it.source = str_of(&m, "source");
-                        it.pinned = m.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-                        it.duration = m.get("duration").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0.0);
-                    }
-                    list.push(it);
-                }
-            }
-            list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.created.cmp(&a.created)));
-            self.rec_cache = Some(list);
+        self.rec_cache.get_or_insert_with(|| read_folder(&self.record_dir, &self.record_meta_dir, true))
+    }
+
+    fn update_entry(&mut self, path: &Path, kind: Kind, item: Option<Item>) {
+        let (dir, cache) = if kind == Kind::Image {
+            (&self.capture_dir, &mut self.cache)
+        } else {
+            (&self.record_dir, &mut self.rec_cache)
+        };
+        if path.parent() != Some(dir.as_path()) {
+            return;
         }
-        self.rec_cache.as_ref().unwrap()
+        if let Some(items) = cache {
+            items.retain(|it| it.path != path);
+            if let Some(item) = item {
+                let at = items.partition_point(|it| compare_items(it, &item).is_lt());
+                items.insert(at, item);
+            }
+        }
+        self.revision += 1;
+    }
+
+    pub fn reload_item(&mut self, item: &Item) -> Option<Item> {
+        let dir = if item.is_recording() { &self.record_dir } else { &self.capture_dir };
+        if item.path.parent() != Some(dir.as_path()) {
+            return None;
+        }
+        let side = if item.is_recording() { &self.record_meta_dir } else { &self.orig_dir };
+        let fresh = item.path.is_file().then(|| Item::read(item.path.clone(), side, item.kind, || item.created));
+        self.update_entry(&item.path, item.kind, fresh.clone());
+        fresh
+    }
+
+    pub fn add_recording(&mut self, id: &str) -> Option<Item> {
+        for (ext, kind) in [("mp4", Kind::Video), ("mp3", Kind::Audio)] {
+            let path = self.record_dir.join(format!("{id}.{ext}"));
+            if path.is_file() {
+                let item = Item::read(path.clone(), &self.record_meta_dir, kind, Stamp::now);
+                self.update_entry(&path, kind, Some(item.clone()));
+                return Some(item);
+            }
+        }
+        None
     }
 
     pub fn find(&mut self, id: &str) -> Option<Item> {
@@ -516,9 +578,24 @@ impl Store {
     pub fn update_meta(&mut self, item: &Item, key: &str, value: Value) -> io::Result<()> {
         let mut m = Self::read_meta(item);
         m.insert(key.into(), value);
-        let r = Self::write_meta(item, &m);
-        self.changed();
-        r
+        Self::write_meta(item, &m)?;
+        let (dir, cache) = if item.is_recording() {
+            (&self.record_dir, &mut self.rec_cache)
+        } else {
+            (&self.capture_dir, &mut self.cache)
+        };
+        if item.path.parent() == Some(dir.as_path()) {
+            if let Some(items) = cache {
+                if let Some(it) = items.iter_mut().find(|it| it.path == item.path) {
+                    it.apply_meta(&m);
+                    if key == "pinned" {
+                        items.sort_by(compare_items);
+                    }
+                }
+            }
+            self.revision += 1;
+        }
+        Ok(())
     }
 
     /// Agrega una captura nueva (PNG ya codificado o imagen BGRA) con su título por defecto.
@@ -534,6 +611,7 @@ impl Store {
         }
         fs::create_dir_all(&self.capture_dir)?;
         fs::write(&path, png_bytes)?;
+        let (width, height) = png_header_size(png_bytes);
         let item = Item {
             id: id.clone(),
             path,
@@ -546,8 +624,8 @@ impl Store {
             note: String::new(),
             section: String::new(),
             pinned: false,
-            width: 0,
-            height: 0,
+            width,
+            height,
             kind: Kind::Image,
             duration: 0.0,
             edited: false,
@@ -559,8 +637,8 @@ impl Store {
             meta.insert("source".into(), Value::String(source.into()));
         }
         Self::write_meta(&item, &meta)?;
-        self.changed();
-        Ok(self.find(&id).unwrap_or(item))
+        self.update_entry(&item.path, item.kind, Some(item.clone()));
+        Ok(item)
     }
 
     /// Manda a la Papelera la captura con su original, metadatos y miniatura, en una sola operación del shell.
@@ -578,7 +656,9 @@ impl Store {
                 let _ = fs::remove_file(f);
             }
         }
-        self.changed();
+        for it in items {
+            self.reload_item(it);
+        }
     }
 
     /// Capturas y grabaciones juntas.
@@ -591,10 +671,11 @@ impl Store {
     // ---- secciones
     pub fn section_names(&mut self) -> Vec<String> {
         let mut names = self.settings.sections.clone();
-        let extra: Vec<String> = self.everything().into_iter().map(|i| i.section).collect();
-        for s in extra {
-            if !s.is_empty() && !names.contains(&s) {
-                names.push(s);
+        self.all();
+        self.recordings();
+        for item in self.cache.iter().chain(&self.rec_cache).flatten() {
+            if !item.section.is_empty() && !names.contains(&item.section) {
+                names.push(item.section.clone());
             }
         }
         names
@@ -607,6 +688,7 @@ impl Store {
         }
         self.settings.sections.push(name.to_string());
         self.save_settings();
+        self.revision += 1;
         true
     }
 
@@ -618,7 +700,6 @@ impl Store {
         for it in items {
             let _ = self.update_meta(it, "section", Value::String(name.into()));
         }
-        self.changed();
     }
 
     pub fn rename_section(&mut self, from: &str, to: &str) {
@@ -641,7 +722,7 @@ impl Store {
             let _ = self.update_meta(it, "section", Value::String(to.into()));
         }
         self.save_settings();
-        self.changed();
+        self.revision += 1;
     }
 
     pub fn delete_section(&mut self, name: &str) {
@@ -651,7 +732,7 @@ impl Store {
             let _ = self.update_meta(it, "section", Value::String(String::new()));
         }
         self.save_settings();
-        self.changed();
+        self.revision += 1;
     }
 
     /// Mueve capturas o grabaciones a otra carpeta. Devuelve cuántos archivos se movieron.
@@ -700,7 +781,6 @@ impl Store {
                 }
             }
         }
-        self.changed();
         moved
     }
 }

@@ -67,6 +67,11 @@ pub struct Editor {
     tool: Tool,
     color: Argb,
     width: f32,
+    /// Opacidad elegida para las herramientas comunes y, aparte, para el resaltador (que arranca translúcido).
+    opacity: f32,
+    hl_opacity: f32,
+    /// Ya se guardó el deshacer del arrastre actual de la barra de opacidad.
+    opacity_undo: bool,
     font_size: f32,
     zoom: f32,
     fit_pending: bool,
@@ -103,11 +108,20 @@ pub struct Editor {
 }
 
 pub fn open(id: Option<String>) {
+    open_with(id, false);
+}
+
+/// Abre una captura recién sacada: si había una edición sin guardar, se guarda sola (sin preguntar).
+pub fn open_new_capture(id: String) {
+    open_with(Some(id), true);
+}
+
+fn open_with(id: Option<String>, autosave: bool) {
     let id = id.or_else(|| store::with(|s| s.all().first().map(|i| i.id.clone())));
     if let Some(h) = host::find("editor") {
         host::activate(h);
         if let Some(id) = id {
-            host::with_view::<Editor, _>(h, |e| e.request_load(id));
+            host::with_view::<Editor, _>(h, |e| e.request_load_with(id, autosave));
         }
         return;
     }
@@ -120,6 +134,9 @@ pub fn open(id: Option<String>) {
         tool: Tool::Arrow,
         color: Argb::from_rgb(230, 30, 40),
         width: 4.0,
+        opacity: 1.0,
+        hl_opacity: marks::default_opacity(Tool::Highlight),
+        opacity_undo: false,
         font_size: 22.0,
         zoom: 1.0,
         fit_pending: true,
@@ -166,10 +183,18 @@ fn to_s(p: P, origin: Pos2, zoom: f32) -> Pos2 {
 
 impl Editor {
     fn request_load(&mut self, id: String) {
+        self.request_load_with(id, false);
+    }
+
+    fn request_load_with(&mut self, id: String, autosave: bool) {
         if self.item.as_ref().is_some_and(|i| i.id == id) {
             return;
         }
         self.commit_text();
+        if self.dirty && autosave {
+            // Llegó una captura nueva: la edición en curso se guarda sola. Si el guardado falla, se pregunta.
+            self.save();
+        }
         if self.dirty {
             self.ask = Some(Ask::Unsaved { next: Some(id) });
         } else {
@@ -345,8 +370,7 @@ impl Editor {
                     meta.insert("section".into(), Value::String(item.section.clone()));
                 }
                 Store::write_meta(&copy, &meta)?;
-                store::with(|s| s.changed());
-                let fresh = store::with(|s| s.find(&copy.id)).unwrap_or(copy);
+                let fresh = store::with(|s| s.reload_item(&copy)).unwrap_or(copy);
                 self.title = fresh.display();
                 self.item = Some(fresh);
                 return Ok(format!("{}{}", t("Guardada como copia · la original quedó intacta · "), self.title));
@@ -356,7 +380,7 @@ impl Editor {
             meta.insert("shapes".into(), marks::marks_to_meta(&self.marks));
             Store::write_meta(&item, &meta)?;
             crate::image::save_png(&final_img, &item.path)?;
-            store::with(|s| s.changed());
+            self.item = Some(store::with(|s| s.reload_item(&item)).unwrap_or(item.clone()));
             Ok(format!("{}{}", t("Guardada · "), item.path.display()))
         })();
         match result {
@@ -527,6 +551,7 @@ impl Editor {
                     }
                 }
             });
+            self.opacity_slider(ui);
             egui::ComboBox::from_id_salt("font").width(70.0).selected_text(egui::RichText::new(format!("Aa {}", self.font_size)).size(super::combo_size())).show_ui(ui, |ui| {
                 super::menu_style(ui);
                 for f in FONTS {
@@ -708,6 +733,51 @@ impl Editor {
         });
         if let Some(s) = side {
             self.extend_canvas(s);
+        }
+    }
+
+    /// Barra de opacidad: con una marca seleccionada la cambia a ella; si no, la de la herramienta activa.
+    fn opacity_slider(&mut self, ui: &mut egui::Ui) {
+        let sel = self.selected.and_then(|i| self.marks.get(i)).map(|m| (m.kind, m.opacity));
+        let kind = sel.map(|s| s.0).unwrap_or(self.tool);
+        if matches!(kind, Tool::Blur | Tool::Crop) {
+            return;
+        }
+        let mut v = sel.map(|s| s.1).unwrap_or(if kind == Tool::Highlight { self.hl_opacity } else { self.opacity });
+        // Compacta (sin rótulo ni casilla) para que la barra entre en un renglón; el nombre va en la ayuda.
+        ui.spacing_mut().slider_width = 74.0;
+        let tip = format!("{} · {}", t("Opacidad"), t("Qué tanto deja ver lo que hay debajo (100 % = tapa por completo)"));
+        let r = ui.add(egui::Slider::new(&mut v, 0.1..=1.0).step_by(0.05).show_value(false)).on_hover_text(&tip);
+        ui.label(RichText::new(format!("{:.0}%", v * 100.0)).font(mono(11.0)).color(colors().muted)).on_hover_text(&tip);
+        if r.changed() {
+            if kind == Tool::Highlight {
+                self.hl_opacity = v;
+            } else {
+                self.opacity = v;
+            }
+            if let Some(i) = self.selected {
+                // Un solo paso de deshacer por arrastre, no uno por cuadro.
+                if !self.opacity_undo {
+                    self.push_undo();
+                    self.opacity_undo = true;
+                }
+                if let Some(m) = self.marks.get_mut(i) {
+                    m.opacity = v;
+                }
+                self.changed();
+            }
+        }
+        if !r.dragged() && !r.changed() {
+            self.opacity_undo = false;
+        }
+    }
+
+    /// Opacidad con que nace una marca nueva de la herramienta `kind`.
+    fn opacity_for(&self, kind: Tool) -> f32 {
+        match kind {
+            Tool::Highlight => self.hl_opacity,
+            Tool::Blur | Tool::Crop | Tool::Select => 1.0,
+            _ => self.opacity,
         }
     }
 
@@ -939,6 +1009,7 @@ impl Editor {
                         self.begin_text(m, Some(i));
                     } else {
                         let mut m = Mark::new(Tool::Text, self.color, self.width, p);
+                        m.opacity = self.opacity_for(Tool::Text);
                         m.pts.truncate(1);
                         m.font_size = self.font_size;
                         self.begin_text(m, None);
@@ -950,6 +1021,7 @@ impl Editor {
                     self.push_undo();
                     let n = self.marks.iter().filter(|m| m.kind == Tool::Step).map(|m| m.number).max().unwrap_or(0) + 1;
                     let mut m = Mark::new(Tool::Step, self.color, self.width, p);
+                    m.opacity = self.opacity_for(Tool::Step);
                     m.pts.truncate(1);
                     m.font_size = self.font_size;
                     m.number = n;
@@ -960,6 +1032,7 @@ impl Editor {
                 Tool::Crop => self.crop = Some((p, p)),
                 tool => {
                     let mut m = Mark::new(tool, self.color, self.width, p);
+                    m.opacity = self.opacity_for(tool);
                     if tool == Tool::Pen {
                         m.pts.truncate(1);
                     }
@@ -1044,12 +1117,13 @@ impl Editor {
         let zoom = self.zoom;
         let Some(te) = self.text.as_mut() else { return };
         let pos = to_s(te.mark.p0(), origin, zoom);
-        let col = te.mark.color.to_egui();
+        let col = te.mark.ink().to_egui();
+        let bg_a = te.mark.fade(235);
         let size = (te.mark.font_size * zoom).max(8.0);
         let mut commit = false;
         egui::Area::new(egui::Id::new("editor-text")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::default()
-                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 235))
+                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, bg_a))
                 .stroke(Stroke::new(2.0, col))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(6, 3))
@@ -1204,7 +1278,8 @@ fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
 /// Dibujo aproximado en pantalla de una marca mientras se crea o se mueve (la versión final la pinta GDI+).
 fn draw_live(p: &egui::Painter, m: &Mark, origin: Pos2, zoom: f32) {
     let s = |q: P| to_s(q, origin, zoom);
-    let col = m.color.to_egui();
+    let col = m.ink().to_egui();
+    let white = Color32::from_white_alpha(m.fade(255));
     let stroke = Stroke::new((m.width * zoom).max(1.0), col);
     match m.kind {
         Tool::Arrow => {
@@ -1227,7 +1302,7 @@ fn draw_live(p: &egui::Painter, m: &Mark, origin: Pos2, zoom: f32) {
             p.add(Shape::ellipse_stroke(r.center(), r.size() / 2.0, stroke));
         }
         Tool::Highlight => {
-            p.rect_filled(Rect::from_two_pos(s(m.p0()), s(m.p1())), 0.0, Color32::from_rgba_unmultiplied(m.color.r(), m.color.g(), m.color.b(), 105));
+            p.rect_filled(Rect::from_two_pos(s(m.p0()), s(m.p1())), 0.0, col);
         }
         Tool::Pen => {
             p.add(Shape::line(m.pts.iter().map(|q| s(*q)).collect(), stroke));
@@ -1237,13 +1312,13 @@ fn draw_live(p: &egui::Painter, m: &Mark, origin: Pos2, zoom: f32) {
         }
         Tool::Step => {
             let r = m.step_radius() * zoom;
-            p.circle(s(m.p0()), r, col, Stroke::new(2.0 * zoom, Color32::WHITE));
-            p.text(s(m.p0()), Align2::CENTER_CENTER, m.number.to_string(), bold(r * 1.1), Color32::WHITE);
+            p.circle(s(m.p0()), r, col, Stroke::new(2.0 * zoom, white));
+            p.text(s(m.p0()), Align2::CENTER_CENTER, m.number.to_string(), bold(r * 1.1), white);
         }
         Tool::Text => {
             let b = m.bounds();
             let r = Rect::from_min_size(s(m.p0()), Vec2::new(b.w, b.h) * zoom);
-            p.rect_filled(r, CornerRadius::same((6.0 * zoom) as u8), Color32::from_rgba_unmultiplied(255, 255, 255, 235));
+            p.rect_filled(r, CornerRadius::same((6.0 * zoom) as u8), Color32::from_rgba_unmultiplied(255, 255, 255, m.fade(235)));
             p.rect_stroke(r, CornerRadius::same((6.0 * zoom) as u8), Stroke::new(2.0 * zoom, col), egui::StrokeKind::Middle);
             p.text(r.min + Vec2::new(6.0, 4.0) * zoom, Align2::LEFT_TOP, &m.text, bold(m.font_size * zoom), col);
         }

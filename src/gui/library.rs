@@ -62,6 +62,7 @@ pub struct Library {
     focus_search: bool,
     revision: u64,
     ocr_revision: u64,
+    last_day: i64,
     visible: Vec<Item>,
     status: String,
     show_options: bool,
@@ -102,6 +103,7 @@ pub fn show() {
         focus_search: false,
         revision: 0,
         ocr_revision: 0,
+        last_day: 0,
         visible: Vec::new(),
         status: t("Listo"),
         show_options: false,
@@ -137,6 +139,7 @@ impl Library {
 
     fn refresh(&mut self) {
         let now = today();
+        self.last_day = now;
         let q = self.search.trim().to_lowercase();
         let mut list = self.source_items();
         list.retain(|it| {
@@ -748,7 +751,24 @@ impl Library {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let now = today();
-        let (all, recs) = store::with(|s| (s.all().clone(), s.recordings().len()));
+        let (totals, sections, unsectioned) = store::with(|s| {
+            let names = s.section_names();
+            let recordings = s.recordings().len();
+            let all = s.all();
+            let mut by_section = std::collections::HashMap::new();
+            let (mut today, mut pinned, mut edited) = (0, 0, 0);
+            for item in all {
+                today += usize::from(item.created.day_number() == now);
+                pinned += usize::from(item.pinned);
+                edited += usize::from(item.edited);
+                *by_section.entry(item.section.as_str()).or_insert(0) += 1;
+            }
+            let sections: Vec<_> = names.into_iter().map(|name| {
+                let count = by_section.get(name.as_str()).copied().unwrap_or_default();
+                (name, count)
+            }).collect();
+            ([all.len(), today, pinned, edited, recordings], sections, by_section.get("").copied().unwrap_or_default())
+        });
         let mut bottom = None;
         let ai_on = store::settings().ai_enabled;
         // Pie fijo, como en .NET: Opciones, Personalizar, Guía y el estado de la IA (con su punto).
@@ -796,24 +816,22 @@ impl Library {
             ui.set_max_width(ui.available_width() - 10.0); // lugar para la barra de desplazamiento
             w::nav_label(ui, &t("BIBLIOTECA"));
             let tabs = [
-                (Tab::All, g::ALL, t("Todas"), all.len()),
-                (Tab::Today, g::TODAY, t("Hoy"), all.iter().filter(|i| i.created.day_number() == now).count()),
-                (Tab::Pinned, g::PIN, t("Fijadas"), all.iter().filter(|i| i.pinned).count()),
-                (Tab::Edited, g::EDIT, t("Editadas"), all.iter().filter(|i| i.edited).count()),
-                (Tab::Recordings, g::VIDEO, t("Grabaciones"), recs),
+                (Tab::All, g::ALL, t("Todas")),
+                (Tab::Today, g::TODAY, t("Hoy")),
+                (Tab::Pinned, g::PIN, t("Fijadas")),
+                (Tab::Edited, g::EDIT, t("Editadas")),
+                (Tab::Recordings, g::VIDEO, t("Grabaciones")),
             ];
-            for (tab, gl, label, n) in tabs {
+            for ((tab, gl, label), n) in tabs.into_iter().zip(totals) {
                 if w::nav_row(ui, gl, &label, Some(n), self.tab == tab).clicked() {
                     self.tab = tab;
                     self.selected.clear();
                 }
             }
             w::nav_label(ui, &t("SECCIONES"));
-            let names = store::with(|s| s.section_names());
-            for n in &names {
-                let k = all.iter().filter(|i| &i.section == n).count();
+            for (n, k) in &sections {
                 let on = self.section.as_deref() == Some(n.as_str());
-                let r = w::nav_row(ui, g::SECTION, n, Some(k), on);
+                let r = w::nav_row(ui, g::SECTION, n, Some(*k), on);
                 if r.clicked() {
                     self.section = if on { None } else { Some(n.clone()) };
                 }
@@ -832,9 +850,8 @@ impl Library {
                     }
                 });
             }
-            let none = all.iter().filter(|i| i.section.is_empty()).count();
             let on = self.section.as_deref() == Some("");
-            if w::nav_row(ui, g::NO_SECTION, &t("Sin sección"), Some(none), on).clicked() {
+            if w::nav_row(ui, g::NO_SECTION, &t("Sin sección"), Some(unsectioned), on).clicked() {
                 self.section = if on { None } else { Some(String::new()) };
             }
             if w::nav_row(ui, g::ADD, &t("Nueva sección"), None, false).clicked() {
@@ -914,12 +931,8 @@ impl Library {
         });
         ui.add_space(8.0);
         let now = today();
-        let all = store::with(|s| s.all().clone());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t("DÍA")).size(super::px(10.0)).strong().color(c.muted));
-            let mut days: Vec<i64> = all.iter().map(|i| i.created.day_number()).collect();
-            days.sort_unstable_by(|a, b| b.cmp(a));
-            days.dedup();
             let label = match &self.day {
                 DayFilter::Any => t("Cualquier día"),
                 DayFilter::Today => t("Hoy"),
@@ -936,13 +949,15 @@ impl Library {
                 ui.selectable_value(&mut self.day, DayFilter::Week, t("Últimos 7 días"));
                 ui.selectable_value(&mut self.day, DayFilter::Month, t("Este mes"));
                 ui.separator();
+                let mut days: Vec<i64> = store::with(|s| s.all().iter().map(|i| i.created.day_number()).collect());
+                days.sort_unstable_by(|a, b| b.cmp(a));
+                days.dedup();
                 for d in days.iter().take(60) {
                     ui.selectable_value(&mut self.day, DayFilter::Day(*d), day_label(*d, now));
                 }
             });
             ui.add_space(8.0);
             ui.label(RichText::new(t("SECCIÓN")).size(super::px(10.0)).strong().color(c.muted));
-            let names = store::with(|s| s.section_names());
             let sel = match &self.section {
                 None => t("Todas"),
                 Some(s) if s.is_empty() => t("Sin sección"),
@@ -952,7 +967,7 @@ impl Library {
                 super::menu_style(ui);
                 ui.selectable_value(&mut self.section, None, t("Todas"));
                 ui.selectable_value(&mut self.section, Some(String::new()), t("Sin sección"));
-                for n in names {
+                for n in store::with(|s| s.section_names()) {
                     ui.selectable_value(&mut self.section, Some(n.clone()), n);
                 }
             });
@@ -1597,16 +1612,12 @@ impl View for Library {
     }
 
     fn ui(&mut self, ctx: &egui::Context, win: &mut WinCtl) {
-        // Al volver a la ventana se relee la carpeta (el vigilante de carpetas cubre el resto).
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
-            store::with(|s| s.changed());
+            crate::watch::refresh_if_unwatched();
         }
         let rev = store::with(|s| s.revision);
         let ocr_rev = crate::ocr::rev();
-        if rev != self.revision || (ocr_rev != self.ocr_revision && !self.search.trim().is_empty()) {
-            if rev != self.revision {
-                crate::ocr::refresh();
-            }
+        if rev != self.revision || today() != self.last_day || (ocr_rev != self.ocr_revision && !self.search.trim().is_empty()) {
             self.revision = rev;
             self.ocr_revision = ocr_rev;
             self.refresh();

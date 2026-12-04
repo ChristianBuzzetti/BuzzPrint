@@ -109,6 +109,13 @@ pub struct Mark {
     pub text: String,
     pub font_size: f32,
     pub number: i32,
+    /// Opacidad de la marca (0,1 a 1). El resaltador arranca translúcido para no tapar el texto de abajo.
+    pub opacity: f32,
+}
+
+/// Opacidad con que nace cada herramienta (y la que se asume si el JSON no trae "o", como el de .NET).
+pub fn default_opacity(kind: Tool) -> f32 {
+    if kind == Tool::Highlight { 105.0 / 255.0 } else { 1.0 }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -139,7 +146,16 @@ impl RectF {
 
 impl Mark {
     pub fn new(kind: Tool, color: Argb, width: f32, at: P) -> Mark {
-        Mark { kind, color, width, pts: vec![at, at], text: String::new(), font_size: 18.0, number: 0 }
+        Mark { kind, color, width, pts: vec![at, at], text: String::new(), font_size: 18.0, number: 0, opacity: default_opacity(kind) }
+    }
+    /// Color con la opacidad aplicada. El resaltador ignora el alfa del color (siempre parte de opaco).
+    pub fn ink(&self) -> Argb {
+        let a = if self.kind == Tool::Highlight { 255.0 } else { self.color.a() as f32 };
+        self.color.with_alpha((a * self.opacity.clamp(0.0, 1.0)).round() as u8)
+    }
+    /// Alfa (0..255) que se le aplica a lo que no es el color propio (fondo del texto, aro del paso).
+    pub fn fade(&self, a: u8) -> u8 {
+        (a as f32 * self.opacity.clamp(0.0, 1.0)).round() as u8
     }
     pub fn p0(&self) -> P {
         self.pts[0]
@@ -228,6 +244,10 @@ impl Mark {
         m.insert("t".into(), Value::String(self.text.clone()));
         m.insert("f".into(), Value::String(fmt_f(self.font_size)));
         m.insert("n".into(), Value::from(self.number));
+        // Solo si difiere de la de fábrica: así el JSON sigue igual al de .NET en el caso común.
+        if (self.opacity - default_opacity(self.kind)).abs() > 0.004 {
+            m.insert("o".into(), Value::String(fmt_f((self.opacity * 100.0).round() / 100.0)));
+        }
         Value::Object(m)
     }
 
@@ -247,14 +267,16 @@ impl Mark {
         if pts.is_empty() {
             return None;
         }
+        let kind = Tool::parse(m.get("k")?.as_str()?)?;
         Some(Mark {
-            kind: Tool::parse(m.get("k")?.as_str()?)?,
+            kind,
             color: Argb(num("c")? as i64 as i32 as u32),
             width: num("w")? as f32,
             pts,
             text: m.get("t").and_then(Value::as_str).unwrap_or("").to_string(),
             font_size: num("f").unwrap_or(18.0) as f32,
             number: num("n").unwrap_or(0.0) as i32,
+            opacity: num("o").map(|o| (o as f32).clamp(0.05, 1.0)).unwrap_or_else(|| default_opacity(kind)),
         })
     }
 }
@@ -365,9 +387,11 @@ fn pixelate_raw(dst: &mut [u8], base: &[u8], bw: u32, bh: u32, m: &Mark) {
 unsafe fn draw(c: &gdip::Canvas, m: &Mark) {
     let g = c.g;
     c.smoothing(true);
+    let ink = m.ink().0;
+    let white = 0x00FF_FFFF | (m.fade(255) as u32) << 24;
     match m.kind {
         Tool::Arrow => {
-            let p = gdip::Pen::new(m.color.0, m.width);
+            let p = gdip::Pen::new(ink, m.width);
             // AdjustableArrowCap(ancho = cap·0,75, alto = cap, relleno), en unidades del grosor.
             let cap_size = 3f32.max(12.0 / m.width.sqrt());
             let mut cap = null_mut();
@@ -378,30 +402,30 @@ unsafe fn draw(c: &gdip::Canvas, m: &Mark) {
             GdipDeleteCustomLineCap(cap as *mut GpCustomLineCap);
         }
         Tool::Line => {
-            let p = gdip::Pen::new(m.color.0, m.width);
+            let p = gdip::Pen::new(ink, m.width);
             GdipSetPenStartCap(p.0, LineCapRound);
             GdipSetPenEndCap(p.0, LineCapRound);
             GdipDrawLine(g, p.0, m.p0().x, m.p0().y, m.p1().x, m.p1().y);
         }
         Tool::Rect => {
-            let p = gdip::Pen::new(m.color.0, m.width);
+            let p = gdip::Pen::new(ink, m.width);
             GdipSetPenLineJoin(p.0, LineJoinRound);
             let r = m.norm();
             GdipDrawRectangle(g, p.0, r.x, r.y, r.w, r.h);
         }
         Tool::Ellipse => {
-            let p = gdip::Pen::new(m.color.0, m.width);
+            let p = gdip::Pen::new(ink, m.width);
             let r = m.norm();
             GdipDrawEllipse(g, p.0, r.x, r.y, r.w, r.h);
         }
         Tool::Highlight => {
             c.smoothing(false);
             let r = m.norm();
-            c.fill_rect(m.color.with_alpha(105).0, r.x, r.y, r.w, r.h);
+            c.fill_rect(ink, r.x, r.y, r.w, r.h);
         }
         Tool::Pen => {
             if m.pts.len() > 1 {
-                let p = gdip::Pen::new(m.color.0, m.width);
+                let p = gdip::Pen::new(ink, m.width);
                 GdipSetPenStartCap(p.0, LineCapRound);
                 GdipSetPenEndCap(p.0, LineCapRound);
                 GdipSetPenLineJoin(p.0, LineJoinRound);
@@ -412,23 +436,23 @@ unsafe fn draw(c: &gdip::Canvas, m: &Mark) {
         Tool::Text => {
             let b = m.bounds();
             let path = gdip::round_path(b.x, b.y, b.w, b.h, 6.0);
-            let bg = gdip::Brush::new(0xEBFFFFFF);
+            let bg = gdip::Brush::new(0x00FF_FFFF | (m.fade(0xEB) as u32) << 24);
             GdipFillPath(g, bg.raw(), path);
-            let p = gdip::Pen::new(m.color.0, 2.0);
+            let p = gdip::Pen::new(ink, 2.0);
             GdipDrawPath(g, p.0, path);
             GdipDeletePath(path);
             let f = gdip::Font::new("Segoe UI", m.font_size, true);
-            c.text(&m.text, &f, m.color.0, m.p0().x + 6.0, m.p0().y + 4.0);
+            c.text(&m.text, &f, ink, m.p0().x + 6.0, m.p0().y + 4.0);
         }
         Tool::Step => {
             let r = m.step_radius();
             let (x, y) = (m.p0().x - r, m.p0().y - r);
-            let fill = gdip::Brush::new(m.color.0);
+            let fill = gdip::Brush::new(ink);
             GdipFillEllipse(g, fill.raw(), x, y, 2.0 * r, 2.0 * r);
-            let ring = gdip::Pen::new(0xFFFFFFFF, 2.0);
+            let ring = gdip::Pen::new(white, 2.0);
             GdipDrawEllipse(g, ring.0, x, y, 2.0 * r, 2.0 * r);
             let f = gdip::Font::new("Segoe UI", r * 1.1, true);
-            let white = gdip::Brush::new(0xFFFFFFFF);
+            let white = gdip::Brush::new(white);
             let mut fmt = null_mut();
             GdipCreateStringFormat(0, 0, &mut fmt);
             GdipSetStringFormatAlign(fmt, StringAlignmentCenter);
@@ -444,4 +468,27 @@ unsafe fn draw(c: &gdip::Canvas, m: &Mark) {
 
 pub fn save_with_gdiplus(img: &Rgba, path: &std::path::Path, fmt: &str) -> std::io::Result<()> {
     gdip::save(img, path, fmt)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opacidad_ida_y_vuelta_y_compatible_con_net() {
+        // Sin "o" (JSON de .NET o anterior): el resaltador queda translúcido como siempre y el resto opaco.
+        let hl = Mark::from_json(&serde_json::json!({"k": "Highlight", "c": -10496, "w": "4", "p": "1,1 9,9"})).unwrap();
+        assert!((hl.opacity - 105.0 / 255.0).abs() < 1e-4);
+        assert_eq!(hl.ink().a(), 105);
+        let r = Mark::from_json(&serde_json::json!({"k": "Rect", "c": -65536, "w": "4", "p": "1,1 9,9"})).unwrap();
+        assert_eq!(r.opacity, 1.0);
+        assert!(r.to_json().get("o").is_none(), "la opacidad de fábrica no se escribe");
+        // Una opacidad elegida se guarda y se recupera.
+        let mut m = hl.clone();
+        m.opacity = 0.2;
+        let back = Mark::from_json(&m.to_json()).unwrap();
+        assert!((back.opacity - 0.2).abs() < 1e-4);
+        assert_eq!(back.ink().a(), 51);
+    }
 }
