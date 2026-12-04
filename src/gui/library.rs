@@ -339,11 +339,15 @@ impl Library {
             "about" => post(Cmd::Run(Box::new(crate::gui::guide::about))),
             "lang-en" | "lang-es" => {
                 let lang = if a == "lang-es" { "es" } else { "en" };
-                store::with(|s| {
+                let changed = store::with(|s| {
+                    let changed = s.settings.language != lang;
                     s.settings.language = lang.into();
                     s.save_settings();
+                    changed
                 });
-                self.status = t("El idioma cambia al reiniciar BuzzPrint.");
+                if changed {
+                    super::settings::relaunch();
+                }
             }
             "exit" => post(Cmd::Quit),
             _ => {}

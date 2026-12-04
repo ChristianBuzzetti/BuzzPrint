@@ -116,6 +116,20 @@ pub fn open_new_capture(id: String) {
     open_with(Some(id), true);
 }
 
+/// Guarda sin preguntar lo que esté pendiente en el editor (anotaciones, texto en curso y nota).
+/// Se usa antes de reiniciar BuzzPrint para no perder nada.
+pub fn save_pending() {
+    if let Some(h) = host::find("editor") {
+        host::with_view::<Editor, _>(h, |e| {
+            e.commit_text();
+            e.save_note();
+            if e.dirty {
+                e.save();
+            }
+        });
+    }
+}
+
 fn open_with(id: Option<String>, autosave: bool) {
     let id = id.or_else(|| store::with(|s| s.all().first().map(|i| i.id.clone())));
     if let Some(h) = host::find("editor") {

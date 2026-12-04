@@ -181,8 +181,11 @@ impl View for RecBar {
 
         let frame = egui::Frame::default().fill(c.header).stroke(Stroke::new(1.0, c.accent_card_ring)).corner_radius(w::radius()).inner_margin(egui::Margin { left: 12, right: 8, top: 8, bottom: 8 });
         let resp = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            // Regla de acento arriba.
+            // Arrastre desde el fondo: se registra ANTES que los botones para quedar debajo de ellos. Si se
+            // registra después, egui lo considera encima y se come los clics (solo el borde del botón respondía).
             let r = ui.max_rect().expand2(Vec2::new(12.0, 8.0));
+            let bg = ui.interact(r, ui.id().with("recbar-drag"), Sense::drag());
+            // Regla de acento arriba.
             ui.painter().rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(r.width(), 2.0)), 0.0, c.accent);
             ui.horizontal_centered(|ui| {
                 // Punto que titila.
@@ -248,9 +251,10 @@ impl View for RecBar {
                     }
                 });
             });
+            bg
         });
         // Arrastrar la barra desde el fondo.
-        let bg = resp.response.interact(Sense::drag());
+        let bg = resp.inner;
         if bg.dragged() {
             let d = bg.drag_delta() * win.ppp;
             unsafe {

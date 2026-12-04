@@ -502,12 +502,9 @@ impl SettingsView {
             if lang != self.st.language {
                 self.st.language = lang;
                 self.save();
-                self.status = t("El idioma cambia al reiniciar BuzzPrint.");
+                relaunch();
             }
         });
-        if ui.button(t("Reiniciar BuzzPrint")).clicked() {
-            relaunch();
-        }
     }
 
     /// Personalizar, en solapas: Colores (paleta y acento), Interfaz, Logo y Boberto.
@@ -765,11 +762,16 @@ fn group(ui: &mut egui::Ui, title: &str, hint: &str, add: impl FnOnce(&mut egui:
         });
 }
 
-fn relaunch() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--relaunch").spawn();
-    }
-    post(Cmd::Quit);
+/// Reinicia BuzzPrint (p. ej. para aplicar el idioma). Antes guarda lo pendiente del editor; la instancia
+/// nueva espera a que esta termine de cerrarse (`--relaunch`).
+pub fn relaunch() {
+    post(Cmd::Run(Box::new(|| {
+        crate::gui::editor::save_pending();
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--relaunch").spawn();
+        }
+        post(Cmd::Quit);
+    })));
 }
 
 impl SettingsView {
