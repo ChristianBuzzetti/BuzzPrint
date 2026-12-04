@@ -994,6 +994,9 @@ impl Editor {
                 self.commit_text();
                 return;
             }
+            // egui avisa que empezó el arrastre recién cuando el mouse ya se movió unos píxeles (más si se mueve
+            // rápido): la marca arranca donde se apretó el botón, no donde se detectó el arrastre.
+            let p = ui.input(|i| i.pointer.press_origin()).map(|o| to_p(o, origin, self.zoom)).unwrap_or(p);
             self.drag_start = Some(p);
             match self.tool {
                 Tool::Select => {
